@@ -1,6 +1,8 @@
 let latestOverview = null;
 let settingsLoaded = false;
 let revealedNodeToken = "";
+let showJoinTokenPlain = false;
+let renderedNodeKey = "";
 
 const $ = (id) => document.getElementById(id);
 
@@ -20,16 +22,17 @@ function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, (m) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[m]));
 }
 
-function stateBadge(st) {
-  const map = {
-    hot: ["st-hot", "🟢 热备就绪 (HOT)"],
-    cold: ["st-cold", "💤 冷启动休眠 (0MB显存)"],
-    warming: ["st-warming", "🟡 正在预热加载..."],
-    backoff: ["st-backoff", "🟠 自动退避保护中"],
-    paused: ["st-paused", "⏸ 已手动暂停"],
-    offline: ["st-offline", "⚫ 离线"]
-  };
-  const [cls, txt] = map[st] || ["st-offline", st];
+const STATE_MAP = {
+  hot: ["st-hot", "🟢 热备就绪 (HOT)"],
+  cold: ["st-cold", "💤 冷启动休眠 (0MB显存)"],
+  warming: ["st-warming", "🟡 正在预热加载..."],
+  backoff: ["st-backoff", "🟠 自动退避保护中"],
+  paused: ["st-paused", "⏸ 已手动暂停"],
+  offline: ["st-offline", "⚫ 离线"]
+};
+
+function stateBadgeHtml(st) {
+  const [cls, txt] = STATE_MAP[st] || ["st-offline", st];
   return `<span class="state-badge ${cls}">${txt}</span>`;
 }
 
@@ -45,7 +48,6 @@ document.querySelectorAll("#navTabs button").forEach((btn) => {
   });
 });
 
-// Initialize dynamic integration snippets using current origin
 function initSnippets() {
   const origin = location.origin;
   $("originLabel").textContent = origin;
@@ -91,6 +93,120 @@ async function fetchOverview() {
   }
 }
 
+function buildNodeCardShell(n) {
+  const card = document.createElement("div");
+  card.className = "card node-card";
+  card.dataset.nodeId = n.node_id;
+  const nid = esc(n.node_id);
+  card.innerHTML = `
+    <div class="node-head">
+      <div class="node-title-wrap">
+        <div class="node-title" data-f="name"></div>
+        <div class="node-gpu-sub" data-f="gpu"></div>
+      </div>
+      <span class="state-badge" data-f="badge"></span>
+    </div>
+    <div class="muted" style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px">
+      <span data-f="power"></span>
+      <span data-f="stats"></span>
+    </div>
+    <div class="tag-list hidden" data-f="reasons"></div>
+    <div class="metric-row">
+      <div class="metric-head"><span>GPU 利用率</span><span data-f="gpuTxt"></span></div>
+      <div class="bar" data-f="gpuBar"><div style="width:0%"></div></div>
+    </div>
+    <div class="metric-row">
+      <div class="metric-head"><span data-f="vramLbl">显存 / 模型常驻</span><span data-f="vramTxt"></span></div>
+      <div class="bar" data-f="vramBar"><div style="width:0%"></div></div>
+    </div>
+    <div class="metric-row">
+      <div class="metric-head"><span data-f="ramLbl">系统内存 RAM</span><span data-f="ramTxt"></span></div>
+      <div class="bar" data-f="ramBar"><div style="width:0%"></div></div>
+    </div>
+    <div class="policy-chips" data-f="chips"></div>
+    <div class="btn-row node-actions">
+      <button class="btn btn-pri" onclick="nodeCmd('${nid}','wake')">⚡ 预热唤醒</button>
+      <button class="btn" onclick="nodeCmd('${nid}','unload')">💤 卸载显存</button>
+      <button class="btn" data-f="pauseBtn"></button>
+      <button class="btn" onclick="openNodeModal('${nid}')">⚙ 调度与退避策略</button>
+    </div>`;
+  return card;
+}
+
+function updateNodeCardInPlace(card, n) {
+  const q = (f) => card.querySelector(`[data-f="${f}"]`);
+  const t = n.telemetry || {};
+  const bp = n.backoff_policy || {};
+  const ramPct = t.ram_total_mb ? Math.min(100, Math.round((t.ram_used_mb / t.ram_total_mb) * 100)) : 0;
+  const vramTotal = t.vram_total_mb || t.ram_total_mb || 0;
+  const vramUsed = t.vram_used_mb != null ? t.vram_used_mb : (t.engine_rss_mb || 0);
+  const vramPct = vramTotal ? Math.min(100, Math.round((vramUsed / vramTotal) * 100)) : 0;
+  const gpuPct = Math.round(t.gpu_util_percent || 0);
+  const cpuPct = Math.round(t.cpu_percent || 0);
+
+  q("name").textContent = n.name;
+  q("gpu").textContent = n.gpu_name;
+  q("gpu").title = n.gpu_name;
+
+  const [bCls, bTxt] = STATE_MAP[n.engine_state] || ["st-offline", n.engine_state];
+  const badge = q("badge");
+  badge.className = `state-badge ${bCls}`;
+  badge.textContent = bTxt;
+
+  const battText = t.has_battery
+    ? (t.on_battery ? `🔋 电池 (${t.battery_percent ?? "?"}%)` : `🔌 交流电源 (${t.battery_percent ?? 100}%)`)
+    : "🔌 桌面/虚拟机直供电";
+  q("power").textContent = `${battText} · 权重 ${n.priority ?? 80}`;
+  q("stats").textContent = `并发 ${n.active_requests || 0}/${n.max_concurrency || 2} · 累计 ${n.total_requests || 0} 次 · ${n.last_tps || 0} t/s`;
+
+  const reasonsEl = q("reasons");
+  const reasons = n.backoff_reasons || [];
+  if (reasons.length) {
+    reasonsEl.classList.remove("hidden");
+    reasonsEl.innerHTML = reasons.map((r) => `<span class="tag-warn">⚠️ ${esc(r)}</span>`).join("");
+  } else {
+    reasonsEl.classList.add("hidden");
+    reasonsEl.innerHTML = "";
+  }
+
+  q("gpuTxt").textContent = `${gpuPct}%${t.idle_seconds ? ` · 空闲 ${Math.round(t.idle_seconds)}s` : ""}`;
+  const gpuBar = q("gpuBar");
+  gpuBar.classList.toggle("warn", gpuPct > (bp.max_gpu_util_pct || 80));
+  gpuBar.firstElementChild.style.width = `${gpuPct}%`;
+
+  q("vramLbl").textContent = `显存 / 模型常驻 (${t.vram_total_mb ? "VRAM" : "Unified"})`;
+  q("vramTxt").textContent = `${Math.round(vramUsed)} / ${Math.round(vramTotal)} MB (引擎 ${Math.round(t.engine_rss_mb || 0)} MB)`;
+  const vramBar = q("vramBar");
+  vramBar.classList.toggle("warn", vramPct > 85);
+  vramBar.firstElementChild.style.width = `${vramPct}%`;
+
+  q("ramLbl").textContent = `系统内存 RAM · CPU ${cpuPct}%`;
+  q("ramTxt").textContent = `剩余 ${Math.round(t.ram_free_mb || 0)} / ${Math.round(t.ram_total_mb || 0)} MB`;
+  const ramBar = q("ramBar");
+  ramBar.classList.toggle("warn", ramPct > 88);
+  ramBar.firstElementChild.style.width = `${ramPct}%`;
+
+  const chips = [
+    bp.enabled === false ? "退避已关闭" : `RAM≥${bp.min_free_ram_mb || 2400}MB`,
+    ...(t.vram_total_mb ? [`VRAM≥${bp.min_free_vram_mb || 2200}MB`] : []),
+    `GPU≤${bp.max_gpu_util_pct || 80}% (${bp.trigger_seconds || 9}s/${bp.recover_seconds || 15}s)`,
+    `空闲 ${n.idle_unload_sec || 600}s 卸载`,
+    ...(t.has_battery ? [bp.allow_on_battery ? "电池允许接单" : "电池自动退避"] : [])
+  ];
+  q("chips").innerHTML = chips.map((c) => `<span class="chip">${esc(c)}</span>`).join("");
+
+  const pBtn = q("pauseBtn");
+  if (n.paused) {
+    pBtn.className = "btn";
+    pBtn.textContent = "▶ 恢复接单";
+    pBtn.onclick = () => nodeCmd(n.node_id, "resume");
+  } else {
+    pBtn.className = "btn btn-danger";
+    pBtn.textContent = "⏸ 暂停接单";
+    pBtn.onclick = () => nodeCmd(n.node_id, "pause");
+  }
+}
+
 function renderOverview(d) {
   if (d.app_title) {
     $("appTitle").textContent = d.app_title;
@@ -99,7 +215,9 @@ function renderOverview(d) {
   const online = d.nodes.filter((n) => n.online).length;
   const hot = d.nodes.filter((n) => n.online && n.engine_state === "hot").length;
   $("kpiNodes").textContent = `${online} 在线 / ${hot} 热备`;
-  $("kpiNodesSub").textContent = d.nodes.length ? d.nodes.map((n) => n.name).join(" · ") : "点击右上角「接入新节点」添加 GPU";
+  const namesFull = d.nodes.length ? d.nodes.map((n) => n.name).join(" · ") : "点击右上角「接入新节点」添加 GPU";
+  $("kpiNodesSub").textContent = namesFull;
+  $("kpiNodesSub").title = namesFull;
   $("kpiReqs").textContent = d.stats_24h.requests;
   $("kpiTokens").textContent = `输出 ${d.stats_24h.tokens_out} tokens`;
   $("kpiLat").textContent = `${d.stats_24h.avg_latency_ms} ms`;
@@ -109,73 +227,31 @@ function renderOverview(d) {
   $("kpiQueue").textContent = `${activeQ} 活跃`;
   $("kpiQueueDone").textContent = `已完成 ${d.queue_summary.completed || 0} 个任务`;
 
+  // Zero-jitter in-place node card rendering
   const grid = $("nodesGrid");
+  const nodeKey = d.nodes.map((n) => n.node_id).join("|");
   if (!d.nodes.length) {
-    grid.innerHTML = `<div class="card"><h3>等待 GPU 节点接入</h3><p class="muted">点击右上角「+ 接入新节点」生成配置，在 Mac 或 Windows 运行托盘节点后将自动注册上线。</p></div>`;
+    if (renderedNodeKey !== "__empty__") {
+      renderedNodeKey = "__empty__";
+      grid.innerHTML = `<div class="card"><h3>等待 GPU 节点接入</h3><p class="muted">点击右上角「+ 接入新节点」生成配置，在 Mac 或 Windows 运行托盘节点后将自动注册上线。</p></div>`;
+    }
   } else {
-    grid.innerHTML = d.nodes.map((n) => {
-      const t = n.telemetry || {};
-      const bp = n.backoff_policy || {};
-      const ramPct = t.ram_total_mb ? Math.min(100, Math.round((t.ram_used_mb / t.ram_total_mb) * 100)) : 0;
-      const vramTotal = t.vram_total_mb || t.ram_total_mb || 0;
-      const vramUsed = t.vram_used_mb != null ? t.vram_used_mb : (t.engine_rss_mb || 0);
-      const vramPct = vramTotal ? Math.min(100, Math.round((vramUsed / vramTotal) * 100)) : 0;
-      const gpuPct = Math.round(t.gpu_util_percent || 0);
-      const cpuPct = Math.round(t.cpu_percent || 0);
-      const battText = t.has_battery
-        ? (t.on_battery ? `🔋 电池 (${t.battery_percent ?? "?"}%)` : `🔌 交流电源 (${t.battery_percent ?? 100}%)`)
-        : "🔌 桌面/虚拟机直供电";
-      const reasons = (n.backoff_reasons || []).map((r) => `<span class="tag-warn">⚠️ ${esc(r)}</span>`).join("");
-
-      return `<div class="card">
-        <h3>
-          <span>${esc(n.name)} <span class="muted" style="font-weight:400">(${esc(n.gpu_name)})</span></span>
-          ${stateBadge(n.engine_state)}
-        </h3>
-        <div class="muted" style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px">
-          <span>${battText} · 权重 ${n.priority ?? 80}</span>
-          <span>并发 ${n.active_requests || 0}/${n.max_concurrency || 2} · 累计 ${n.total_requests || 0} 次 · ${n.last_tps || 0} t/s</span>
-        </div>
-        ${reasons ? `<div class="tag-list">${reasons}</div>` : ""}
-
-        <div class="metric-row">
-          <div class="metric-head"><span>GPU 利用率</span><span>${gpuPct}% ${t.idle_seconds ? `· 空闲 ${Math.round(t.idle_seconds)}s` : ""}</span></div>
-          <div class="bar ${gpuPct > (bp.max_gpu_util_pct || 80) ? "warn" : ""}"><div style="width:${gpuPct}%"></div></div>
-        </div>
-        <div class="metric-row">
-          <div class="metric-head"><span>显存 / 模型常驻 (${t.vram_total_mb ? "VRAM" : "Unified"})</span><span>${Math.round(vramUsed)} / ${Math.round(vramTotal)} MB (引擎 ${Math.round(t.engine_rss_mb || 0)} MB)</span></div>
-          <div class="bar ${vramPct > 85 ? "warn" : ""}"><div style="width:${vramPct}%"></div></div>
-        </div>
-        <div class="metric-row">
-          <div class="metric-head"><span>系统内存 RAM · CPU ${cpuPct}%</span><span>剩余 ${Math.round(t.ram_free_mb || 0)} / ${Math.round(t.ram_total_mb || 0)} MB</span></div>
-          <div class="bar ${ramPct > 88 ? "warn" : ""}"><div style="width:${ramPct}%"></div></div>
-        </div>
-
-        <div class="policy-chips">
-          <span class="chip">${bp.enabled === false ? "退避已关闭" : `退避: RAM≥${bp.min_free_ram_mb || 2400}MB`}</span>
-          ${t.vram_total_mb ? `<span class="chip">VRAM≥${bp.min_free_vram_mb || 2200}MB</span>` : ""}
-          <span class="chip">GPU≤${bp.max_gpu_util_pct || 80}% (${bp.trigger_seconds || 9}s/${bp.recover_seconds || 15}s)</span>
-          <span class="chip">空闲 ${n.idle_unload_sec || 600}s 卸载</span>
-          ${t.has_battery ? `<span class="chip">${bp.allow_on_battery ? "电池允许接单" : "电池自动退避"}</span>` : ""}
-        </div>
-
-        <div class="btn-row">
-          <button class="btn btn-pri" onclick="nodeCmd('${esc(n.node_id)}','wake')">⚡ 预热唤醒</button>
-          <button class="btn" onclick="nodeCmd('${esc(n.node_id)}','unload')">💤 卸载显存</button>
-          ${n.paused
-            ? `<button class="btn" onclick="nodeCmd('${esc(n.node_id)}','resume')">▶ 恢复接单</button>`
-            : `<button class="btn btn-danger" onclick="nodeCmd('${esc(n.node_id)}','pause')">⏸ 暂停接单</button>`}
-          <button class="btn" onclick="openNodeModal('${esc(n.node_id)}')">⚙ 调度与退避策略</button>
-        </div>
-      </div>`;
-    }).join("");
+    if (renderedNodeKey !== nodeKey) {
+      renderedNodeKey = nodeKey;
+      grid.innerHTML = "";
+      for (const n of d.nodes) grid.appendChild(buildNodeCardShell(n));
+    }
+    for (const n of d.nodes) {
+      const card = grid.querySelector(`.node-card[data-node-id="${CSS.escape(n.node_id)}"]`);
+      if (card) updateNodeCardInPlace(card, n);
+    }
   }
 
   const fb = d.fallback;
   $("fallbackCard").innerHTML = `
     <h3>
       <span>🛡️ 中枢内置 CPU 同步兜底引擎 (${esc(fb.engine)})</span>
-      ${stateBadge(fb.available ? fb.state : "offline")}
+      ${stateBadgeHtml(fb.available ? fb.state : "offline")}
     </h3>
     <div class="muted">${
       fb.available
@@ -275,6 +351,8 @@ async function saveNodeModal() {
 
 // Join New Node Wizard
 async function openJoinModal() {
+  showJoinTokenPlain = false;
+  $("jmMaskBtn").textContent = "显示完整 Token";
   if (!revealedNodeToken) {
     const r = await fetch("/api/admin/node-token/reveal", { method: "POST" });
     const j = await r.json().catch(() => ({}));
@@ -284,11 +362,18 @@ async function openJoinModal() {
   $("joinModal").classList.remove("hidden");
 }
 
-function buildJoinConfigObj() {
+function toggleJoinTokenMask() {
+  showJoinTokenPlain = !showJoinTokenPlain;
+  $("jmMaskBtn").textContent = showJoinTokenPlain ? "隐藏 Token" : "显示完整 Token";
+  refreshJoinConfig();
+}
+
+function buildJoinConfigObj(maskToken = false) {
   const plat = $("jmPlatform").value;
   const nodeId = ($("jmNodeId").value || (plat === "mac" ? "mac-node-1" : "win-node-1")).trim();
   const wsProto = location.protocol === "https:" ? "wss:" : "ws:";
-  const wsUrl = `${wsProto}//${location.host}/api/node/ws`;
+  const tok = revealedNodeToken || "REPLACE_WITH_NODE_TOKEN";
+  const shownTok = maskToken && tok.length > 14 ? `${tok.slice(0, 10)}••••••••${tok.slice(-4)}` : tok;
   return {
     node_id: nodeId,
     name: plat === "mac" ? "Mac Apple Silicon (Metal)" : "Windows NVIDIA GPU (CUDA)",
@@ -296,8 +381,8 @@ function buildJoinConfigObj() {
     gpu_name: plat === "mac" ? "Apple Silicon GPU (Metal)" : "NVIDIA CUDA GPU",
     default_priority: plat === "win" ? 100 : 80,
     max_concurrency: 2,
-    hub_ws_urls: [wsUrl],
-    node_token: revealedNodeToken || "REPLACE_WITH_NODE_TOKEN",
+    hub_ws_urls: [`${wsProto}//${location.host}/api/node/ws`],
+    node_token: shownTok,
     web_admin_url: location.origin + "/",
     local_port: 18981,
     idle_unload_sec: 600,
@@ -318,11 +403,16 @@ function buildJoinConfigObj() {
 }
 
 function refreshJoinConfig() {
-  $("jmConfigOut").textContent = JSON.stringify(buildJoinConfigObj(), null, 2);
+  $("jmConfigOut").textContent = JSON.stringify(buildJoinConfigObj(!showJoinTokenPlain), null, 2);
+}
+
+async function copyJoinConfig() {
+  await navigator.clipboard.writeText(JSON.stringify(buildJoinConfigObj(false), null, 2) + "\n");
+  toast("完整 config.json（含真实 Token）已复制");
 }
 
 function downloadJoinConfig() {
-  const blob = new Blob([JSON.stringify(buildJoinConfigObj(), null, 2) + "\n"], { type: "application/json" });
+  const blob = new Blob([JSON.stringify(buildJoinConfigObj(false), null, 2) + "\n"], { type: "application/json" });
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
   a.download = "config.json";
@@ -448,7 +538,7 @@ async function loadJobs() {
       <td>${fmtTime(j.created_at)}</td>
       <td>
         <button class="btn-xs" onclick="viewJob('${esc(j.job_id)}')">结果</button>
-        ${j.status === "queued" || j.status === "running" ? `<button class="btn-xs" onclick="cancelJob('${esc(j.job_id)}')">取消</button>` : ""}
+        ${j.status === "queued" || j.status === "running" ? `<button class="btn-xs btn-xs-danger" onclick="cancelJob('${esc(j.job_id)}')">取消</button>` : ""}
       </td>
     </tr>`).join("");
 }
@@ -483,7 +573,7 @@ async function loadKeys() {
       <td style="display:flex;gap:6px;flex-wrap:wrap">
         <button class="btn-xs" onclick="copyKey('${esc(k.id)}')">复制 Key</button>
         <button class="btn-xs" onclick="toggleKey('${esc(k.id)}', ${!k.enabled})">${k.enabled ? "禁用" : "启用"}</button>
-        ${k.id !== "key_primary" ? `<button class="btn-xs" onclick="deleteKey('${esc(k.id)}')">删除</button>` : ""}
+        ${k.id !== "key_primary" ? `<button class="btn-xs btn-xs-danger" onclick="deleteKey('${esc(k.id)}')">删除</button>` : ""}
       </td>
     </tr>`).join("");
 }

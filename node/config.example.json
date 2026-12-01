@@ -1,0 +1,30 @@
+{
+  "node_id": "gpu-node-1",
+  "name": "My GPU Worker Node",
+  "platform": "auto",
+  "gpu_name": "auto",
+  "default_priority": 90,
+  "max_concurrency": 2,
+  "hub_ws_urls": [
+    "ws://127.0.0.1:9189/api/node/ws"
+  ],
+  "node_token": "REPLACE_WITH_NODE_TOKEN_FROM_HUB",
+  "web_admin_url": "http://127.0.0.1:9189/",
+  "llama_bin": "",
+  "model_path": "",
+  "local_port": 18981,
+  "idle_unload_sec": 600,
+  "paused": false,
+  "auto_download": true,
+  "backoff_policy": {
+    "enabled": true,
+    "allow_on_battery": false,
+    "min_free_ram_mb": 2400,
+    "min_free_vram_mb": 2200,
+    "max_gpu_util_pct": 80,
+    "max_cpu_util_pct": 85,
+    "trigger_seconds": 9,
+    "recover_seconds": 15,
+    "unload_on_backoff": true
+  }
+}

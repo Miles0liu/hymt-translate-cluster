@@ -167,7 +167,8 @@ class WorkerNodeAgent:
         self.platform_tag: str = det_plat if self.cfg.get("platform") in (None, "", "auto") else str(self.cfg["platform"])
         self.gpu_name: str = det_gpu if self.cfg.get("gpu_name") in (None, "", "auto") else str(self.cfg["gpu_name"])
         self.default_priority: int = int(self.cfg.get("default_priority", det_prio))
-        self.max_concurrency: int = int(self.cfg.get("max_concurrency", 2))
+        self.max_concurrency: int = max(1, int(self.cfg.get("max_concurrency", 4 if IS_WIN else 2)))
+        self.ctx_per_slot: int = max(2048, int(self.cfg.get("ctx_per_slot", 4096)))
         self.hub_urls: list[str] = list(self.cfg["hub_ws_urls"])
         self.node_token: str = self.cfg["node_token"]
         self.web_admin_url: str = self.cfg.get("web_admin_url", "http://127.0.0.1:9189/")
@@ -335,13 +336,14 @@ class WorkerNodeAgent:
                 self._notify_ui()
                 raise
 
+            total_ctx = self.ctx_per_slot * self.max_concurrency
             cmd = [
                 str(llama_bin),
                 "-m", str(model_path),
                 "--host", "127.0.0.1",
                 "--port", str(self.local_port),
                 "-ngl", "99",
-                "-c", "2048",
+                "-c", str(total_ctx),
                 "-np", str(self.max_concurrency),
                 "--cache-ram", "0",
                 "--no-webui",
@@ -350,7 +352,12 @@ class WorkerNodeAgent:
             if IS_WIN:
                 env["PATH"] = f"{llama_bin.parent};{env.get('PATH', '')}"
 
-            logging.info("Cold-starting llama-server on 127.0.0.1:%d ...", self.local_port)
+            logging.info(
+                "Cold-starting llama-server on 127.0.0.1:%d (ctx=%d, slots=%d) ...",
+                self.local_port,
+                total_ctx,
+                self.max_concurrency,
+            )
             self.proc = subprocess.Popen(
                 cmd,
                 cwd=str(llama_bin.parent),
@@ -400,9 +407,9 @@ class WorkerNodeAgent:
         if t.get("has_battery") and t.get("on_battery") and not bp.get("allow_on_battery", False):
             reasons.append(f"电池供电自动退避 ({t.get('battery_percent', '?')}%)")
 
-        # 2. RAM & macOS VM pressure check (50% hysteresis buffer when already hot)
-        if IS_MAC and int(t.get("vm_pressure_level", 1)) >= 2:
-            reasons.append(f"macOS 内存压力告警 (level={t['vm_pressure_level']})")
+        # 2. RAM & macOS VM pressure check (only level>=4 CRITICAL; level=2 WARN is common with cached files)
+        if IS_MAC and int(t.get("vm_pressure_level", 1)) >= 4:
+            reasons.append(f"macOS 内存严重压力告警 (level={t['vm_pressure_level']})")
         ram_min = float(bp.get("min_free_ram_mb", 2400))
         eff_ram_min = ram_min * 0.55 if is_hot else ram_min
         if t["ram_free_mb"] < eff_ram_min:

@@ -5,6 +5,7 @@
   "gpu_name": "auto",
   "default_priority": 90,
   "max_concurrency": 2,
+  "ctx_per_slot": 4096,
   "hub_ws_urls": [
     "ws://127.0.0.1:9189/api/node/ws"
   ],

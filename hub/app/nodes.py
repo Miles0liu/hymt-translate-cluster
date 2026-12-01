@@ -44,6 +44,23 @@ class NodeManager:
         self.pending_streams: dict[str, asyncio.Queue] = {}
         self.known_nodes_meta: dict[str, dict] = {}
         self._lock = asyncio.Lock()
+        self._slot_cond: asyncio.Condition | None = None
+        self._slot_cond_loop: asyncio.AbstractEventLoop | None = None
+
+    def _get_slot_cond(self) -> asyncio.Condition:
+        loop = asyncio.get_running_loop()
+        if self._slot_cond is None or self._slot_cond_loop is not loop:
+            self._slot_cond = asyncio.Condition()
+            self._slot_cond_loop = loop
+        return self._slot_cond
+
+    async def _notify_slots(self) -> None:
+        try:
+            cond = self._get_slot_cond()
+            async with cond:
+                cond.notify_all()
+        except RuntimeError:
+            pass
 
     def _load_saved_node_cfg(self, node_id: str, default_priority: int, hello_policy: dict | None = None) -> dict:
         settings = S.get_settings()
@@ -137,6 +154,7 @@ class NodeManager:
             }
 
         await self._push_config(node)
+        await self._notify_slots()
         return node
 
     async def _push_config(self, node: ConnectedNode) -> None:
@@ -157,6 +175,7 @@ class NodeManager:
                 self.nodes.pop(node.node_id, None)
             if node.node_id in self.known_nodes_meta:
                 self.known_nodes_meta[node.node_id]["last_seen_at"] = time.time()
+        await self._notify_slots()
 
     async def send_json(self, node: ConnectedNode, payload: dict) -> None:
         async with node.send_lock:
@@ -171,6 +190,7 @@ class NodeManager:
                     self.known_nodes_meta[node.node_id]["last_seen_at"] = node.last_seen_at
                 mtype = msg.get("type")
                 if mtype == "telemetry":
+                    prev_state = (node.engine_state, node.paused)
                     node.engine_state = str(msg.get("engine_state", node.engine_state))
                     node.backoff_reasons = list(msg.get("backoff_reasons", []))
                     if "paused" in msg:
@@ -182,6 +202,8 @@ class NodeManager:
                     node.telemetry = dict(msg.get("telemetry", {}))
                     if msg.get("last_tps"):
                         node.last_tps = float(msg["last_tps"])
+                    if (node.engine_state, node.paused) != prev_state:
+                        await self._notify_slots()
                 elif mtype in ("infer_chunk", "infer_done", "infer_error"):
                     q = self.pending_streams.get(msg.get("req_id", ""))
                     if q is not None:
@@ -262,15 +284,16 @@ class NodeManager:
                 )
         return out
 
-    def select_candidates(self) -> list[ConnectedNode]:
+    def eligible_nodes(self, exclude: set[str] | None = None) -> list[ConnectedNode]:
         now = time.time()
+        skip = exclude or set()
         eligible = [
             n
             for n in self.nodes.values()
-            if not n.paused
+            if n.node_id not in skip
+            and not n.paused
             and n.engine_state not in ("backoff", "paused")
             and now - n.last_seen_at <= 30
-            and n.active_requests < n.max_concurrency
         ]
         eligible.sort(
             key=lambda n: (
@@ -282,8 +305,36 @@ class NodeManager:
         )
         return eligible
 
+    def select_candidates(self, exclude: set[str] | None = None) -> list[ConnectedNode]:
+        return [n for n in self.eligible_nodes(exclude=exclude) if n.active_requests < n.max_concurrency]
+
     def has_gpu_capacity(self) -> bool:
-        return len(self.select_candidates()) > 0
+        return len(self.eligible_nodes()) > 0
+
+    async def acquire_candidate(self, exclude: set[str] | None = None, wait_timeout_sec: float = 15.0) -> ConnectedNode | None:
+        """Reserve a free slot on the best eligible GPU node; wait briefly if GPU nodes are online but momentarily full."""
+        cond = self._get_slot_cond()
+        deadline = time.monotonic() + max(0.0, wait_timeout_sec)
+        async with cond:
+            while True:
+                free = self.select_candidates(exclude=exclude)
+                if free:
+                    node = free[0]
+                    node.active_requests += 1
+                    return node
+                if not self.eligible_nodes(exclude=exclude):
+                    return None
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                try:
+                    await asyncio.wait_for(cond.wait(), timeout=min(1.0, remaining))
+                except asyncio.TimeoutError:
+                    pass
+
+    async def release_candidate(self, node: ConnectedNode) -> None:
+        node.active_requests = max(0, node.active_requests - 1)
+        await self._notify_slots()
 
     async def control_node(self, node_id: str, action: str, params: dict | None = None) -> dict:
         params = params or {}
@@ -340,6 +391,7 @@ class NodeManager:
                 node.paused = paused
                 node.backoff_policy = new_bp
                 await self._push_config(node)
+                await self._notify_slots()
             return {"ok": True, "backoff_policy": new_bp}
 
         if not node:
@@ -350,6 +402,7 @@ class NodeManager:
             with S.db() as c:
                 c.execute("UPDATE node_configs SET paused=?, updated_at=? WHERE node_id=?", (1 if node.paused else 0, time.time(), node_id))
             await self.send_json(node, {"type": "command", "command": action})
+            await self._notify_slots()
             return {"ok": True, "paused": node.paused}
 
         if action in ("wake", "unload"):
@@ -365,11 +418,13 @@ class NodeManager:
         temperature: float = 0.1,
         max_tokens: int = 1024,
         timeout_sec: float = 95.0,
+        slot_acquired: bool = False,
     ) -> AsyncIterator[dict]:
         req_id = "req_" + secrets.token_hex(8)
         q: asyncio.Queue = asyncio.Queue()
         self.pending_streams[req_id] = q
-        node.active_requests += 1
+        if not slot_acquired:
+            node.active_requests += 1
         t0 = time.perf_counter()
         try:
             await self.send_json(
@@ -409,8 +464,9 @@ class NodeManager:
                     node.failed_requests += 1
                     raise RuntimeError(str(msg.get("error") or "Node inference error"))
         finally:
-            node.active_requests = max(0, node.active_requests - 1)
             self.pending_streams.pop(req_id, None)
+            if not slot_acquired:
+                await self.release_candidate(node)
 
     async def complete_chat(
         self,
@@ -420,17 +476,28 @@ class NodeManager:
         allow_cpu_fallback: bool = True,
         fallback_raw_text: str | None = None,
         fallback_target_lang: str = "zh",
+        slot_wait_sec: float = 15.0,
     ) -> dict:
         settings = S.get_settings()
         timeout_sec = float(settings.get("cold_start_timeout_sec", 90)) + 15.0
         last_err: Exception | None = None
+        tried: set[str] = set()
 
-        for node in self.select_candidates():
+        while True:
+            node = await self.acquire_candidate(exclude=tried, wait_timeout_sec=slot_wait_sec)
+            if node is None:
+                break
+            tried.add(node.node_id)
             try:
                 parts: list[str] = []
                 done_meta: dict = {}
                 async for ev in self.stream_chat_on_node(
-                    node, messages, temperature=temperature, max_tokens=max_tokens, timeout_sec=timeout_sec
+                    node,
+                    messages,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    timeout_sec=timeout_sec,
+                    slot_acquired=True,
                 ):
                     if ev["type"] == "delta":
                         parts.append(ev["delta"])
@@ -450,15 +517,14 @@ class NodeManager:
                 }
             except Exception as exc:
                 last_err = exc
+            finally:
+                await self.release_candidate(node)
 
         if allow_cpu_fallback and settings.get("cpu_fallback_enabled", True) and FB.FALLBACK.available():
             src_text = fallback_raw_text
             if src_text is None and messages:
-                src_text = str(messages[-1].get("content", ""))
-                dev_p = settings.get("dev_prompt", "")
-                if dev_p and src_text.startswith(dev_p):
-                    src_text = src_text[len(dev_p) :]
-            if src_text is not None:
+                src_text = P.extract_nmt_fallback_text(messages, settings)
+            if src_text:
                 out = await FB.FALLBACK.translate_texts([src_text], source_lang="en", target_lang=fallback_target_lang)
                 text = out[0] if out else ""
                 p_tok, c_tok = max(1, len(src_text) // 4), max(1, len(text) // 2)

@@ -35,7 +35,7 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title=C.APP_TITLE,
-    version="1.1.0",
+    version="1.1.1",
     docs_url=None,
     redoc_url=None,
     openapi_url=None,
@@ -134,7 +134,7 @@ def _render_login_html() -> str:
 @app.get("/health")
 @app.get("/api/health")
 def health():
-    return {"ok": True, "service": "hymt-translate-hub", "version": "1.1.0"}
+    return {"ok": True, "service": "hymt-translate-hub", "version": "1.1.1"}
 
 
 @app.get("/login")
@@ -223,7 +223,7 @@ def admin_overview():
     hits = int(stats_row["hits"] or 0)
     return {
         "app_title": C.APP_TITLE,
-        "version": "1.1.0",
+        "version": "1.1.1",
         "nodes": N.NODES.list_nodes_view(),
         "fallback": FB.FALLBACK.status(),
         "settings": S.get_settings(),
@@ -393,20 +393,26 @@ async def _translate_batch(
 
 
 async def _stream_or_fallback(
-    adapted: list[dict], raw_last_text: str, temperature: float, max_tokens: int, endpoint: str, key_info: dict, chars_in: int
+    adapted: list[dict], fallback_text: str | None, temperature: float, max_tokens: int, endpoint: str, key_info: dict, chars_in: int
 ):
-    """Unified streaming event source: streams from preferred GPU node or yields single fallback delta."""
+    """Unified streaming event source: waits for a GPU slot, streams from GPU, or falls back safely if no GPU is available."""
     settings = S.get_settings()
     timeout_sec = float(settings.get("cold_start_timeout_sec", 90)) + 15.0
     t0 = time.perf_counter()
-    candidates = N.NODES.select_candidates()
+    node = await N.NODES.acquire_candidate(wait_timeout_sec=15.0)
 
-    if candidates:
-        node = candidates[0]
+    if node is not None:
         out_len = 0
         try:
             yield {"kind": "start", "backend": node.node_id}
-            async for ev in N.NODES.stream_chat_on_node(node, adapted, temperature=temperature, max_tokens=max_tokens, timeout_sec=timeout_sec):
+            async for ev in N.NODES.stream_chat_on_node(
+                node,
+                adapted,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                timeout_sec=timeout_sec,
+                slot_acquired=True,
+            ):
                 if ev["type"] == "delta":
                     out_len += len(ev["delta"])
                     yield {"kind": "delta", "delta": ev["delta"], "backend": node.node_id}
@@ -417,10 +423,17 @@ async def _stream_or_fallback(
                     yield {"kind": "done", "backend": node.node_id, "tokens_out": tok_out}
                     return
         except Exception:
-            pass
+            if out_len > 0:
+                raise
+        finally:
+            await N.NODES.release_candidate(node)
 
     res = await N.NODES.complete_chat(
-        adapted, temperature=temperature, max_tokens=max_tokens, allow_cpu_fallback=True, fallback_raw_text=raw_last_text
+        adapted,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        allow_cpu_fallback=fallback_text is not None,
+        fallback_raw_text=fallback_text,
     )
     tok_out = int(res["usage"].get("completion_tokens", max(1, len(res["text"]) // 2)))
     A.record_key_usage(key_info["id"], chars_in, tok_out)
@@ -461,6 +474,7 @@ async def openai_chat_completions(request: Request):
 
     norm_msgs = [{"role": str(m.get("role", "user")), "content": _extract_text(m.get("content", ""))} for m in raw_msgs]
     adapted = P.adapt_chat_messages(norm_msgs, model, settings)
+    fb_text = P.extract_nmt_fallback_text(norm_msgs, settings)
     temperature = float(body.get("temperature", 0.1))
     max_tokens = max(16, min(4096, int(body.get("max_tokens") or body.get("max_completion_tokens") or 1024)))
     chars_in = sum(len(m["content"]) for m in norm_msgs)
@@ -471,7 +485,11 @@ async def openai_chat_completions(request: Request):
     if not body.get("stream", False):
         try:
             res = await N.NODES.complete_chat(
-                adapted, temperature=temperature, max_tokens=max_tokens, allow_cpu_fallback=True, fallback_raw_text=norm_msgs[-1]["content"]
+                adapted,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                allow_cpu_fallback=fb_text is not None,
+                fallback_raw_text=fb_text,
             )
         except Exception as exc:
             S.log_request("/v1/chat/completions", "error", 503, (time.perf_counter() - t0) * 1000, chars_in, 0, False)
@@ -495,7 +513,7 @@ async def openai_chat_completions(request: Request):
 
     async def sse_gen():
         try:
-            async for ev in _stream_or_fallback(adapted, norm_msgs[-1]["content"], temperature, max_tokens, "/v1/chat/completions", key_info, chars_in):
+            async for ev in _stream_or_fallback(adapted, fb_text, temperature, max_tokens, "/v1/chat/completions", key_info, chars_in):
                 if ev["kind"] == "start":
                     chunk = {"id": chat_id, "object": "chat.completion.chunk", "created": created_ts, "model": model, "system_fingerprint": ev["backend"], "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}]}
                     yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
@@ -531,6 +549,7 @@ async def anthropic_messages(request: Request):
         raise HTTPException(400, {"type": "error", "error": {"type": "invalid_request_error", "message": "messages required"}})
 
     adapted = P.adapt_chat_messages(norm_msgs, model, settings)
+    fb_text = P.extract_nmt_fallback_text(norm_msgs, settings)
     chars_in = sum(len(m["content"]) for m in norm_msgs)
     msg_id = "msg_" + secrets.token_hex(12)
     t0 = time.perf_counter()
@@ -538,7 +557,11 @@ async def anthropic_messages(request: Request):
     if not body.get("stream", False):
         try:
             res = await N.NODES.complete_chat(
-                adapted, temperature=temperature, max_tokens=max_tokens, allow_cpu_fallback=True, fallback_raw_text=norm_msgs[-1]["content"]
+                adapted,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                allow_cpu_fallback=fb_text is not None,
+                fallback_raw_text=fb_text,
             )
         except Exception as exc:
             raise HTTPException(503, {"type": "error", "error": {"type": "overloaded_error", "message": str(exc)}}) from exc
@@ -564,7 +587,7 @@ async def anthropic_messages(request: Request):
         yield f"event: message_start\ndata: {json.dumps({'type': 'message_start', 'message': {'id': msg_id, 'type': 'message', 'role': 'assistant', 'model': model, 'content': [], 'stop_reason': None, 'usage': {'input_tokens': max(1, chars_in // 4), 'output_tokens': 0}}})}\n\n"
         yield f"event: content_block_start\ndata: {json.dumps({'type': 'content_block_start', 'index': 0, 'content_block': {'type': 'text', 'text': ''}})}\n\n"
         out_tokens = 0
-        async for ev in _stream_or_fallback(adapted, norm_msgs[-1]["content"], temperature, max_tokens, "/v1/messages", key_info, chars_in):
+        async for ev in _stream_or_fallback(adapted, fb_text, temperature, max_tokens, "/v1/messages", key_info, chars_in):
             if ev["kind"] == "delta":
                 yield f"event: content_block_delta\ndata: {json.dumps({'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'text_delta', 'text': ev['delta']}}, ensure_ascii=False)}\n\n"
             elif ev["kind"] == "done":

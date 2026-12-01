@@ -1,0 +1,78 @@
+name: Release Mac & Windows GPU Nodes
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.1.0)"
+        required: true
+        default: "v1.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install Node & PyInstaller Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r node/requirements.txt pyinstaller
+      - name: Build macOS Menu Bar .app Bundle
+        run: |
+          chmod +x node/build_mac.sh
+          PYTHON_BIN="$(which python)" ./node/build_mac.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hymt-node-macos
+          path: dist/HyMTNode-macos-*.zip
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install Node & PyInstaller Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r node/requirements.txt pyinstaller
+      - name: Build Windows Tray .exe
+        run: |
+          powershell -ExecutionPolicy Bypass -File node/build_win.ps1 -PythonBin python
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hymt-node-windows
+          path: dist/HyMTNode-windows-x64.zip
+
+  publish-release:
+    needs: [build-macos, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Generate SHA256SUMS
+        run: |
+          cd artifacts
+          sha256sum *.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: "Hy-MT2 Translate Cluster ${{ inputs.tag || github.ref_name }}"
+          generate_release_notes: true
+          files: |
+            artifacts/*.zip
+            artifacts/SHA256SUMS.txt

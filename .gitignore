@@ -1,0 +1,39 @@
+# Python / Virtualenvs
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+
+# PyInstaller build artifacts
+build/
+dist/
+*.spec
+
+# Local configs, secrets, logs & runtime data
+.env
+config.json
+config.*.json
+*secrets*.json
+API_KEY.txt
+logs/
+data/
+*.db
+*.db-wal
+*.db-shm
+*.log
+
+# Downloaded binaries & large model weights (downloaded automatically on first run)
+*.gguf
+*.bin
+*.spm
+bin/
+models/
+hub/models/
+
+# OS metadata
+.DS_Store
+._*
+Thumbs.db

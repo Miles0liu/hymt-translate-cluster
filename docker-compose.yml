@@ -1,0 +1,24 @@
+services:
+  hub:
+    build:
+      context: ./hub
+      dockerfile: Dockerfile
+    image: hymt-translate-hub:latest
+    container_name: hymt-translate-hub
+    restart: unless-stopped
+    ports:
+      - "${TRANSLATE_WEB_PORT:-9189}:9189"
+    env_file:
+      - .env
+    environment:
+      DATA_DIR: /data
+      TRANSLATE_WEB_PORT: "9189"
+      TRANSLATE_WEB_BIND: "0.0.0.0"
+    volumes:
+      - ./data:/data
+    healthcheck:
+      test: ["CMD", "python", "-m", "app.serve", "health"]
+      interval: 20s
+      timeout: 6s
+      start_period: 15s
+      retries: 3

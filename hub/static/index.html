@@ -1,0 +1,316 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Hy-MT2 Translate Hub</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span class="brand-dot" id="liveDot" title="实时同步中"></span>
+    <span id="appTitle">Hy-MT2 Translate Hub</span>
+    <span class="pill">Hy-MT2-1.8B</span>
+  </div>
+  <nav id="navTabs">
+    <button data-tab="cluster" class="active">集群节点</button>
+    <button data-tab="playground">在线调试与接入</button>
+    <button data-tab="async">异步队列</button>
+    <button data-tab="keys">API 密钥</button>
+    <button data-tab="settings">全局策略与日志</button>
+  </nav>
+  <div class="header-actions">
+    <button class="btn btn-pri" onclick="openJoinModal()">+ 接入新节点</button>
+    <button class="btn" onclick="logout()">退出</button>
+  </div>
+</header>
+
+<main class="container">
+  <section class="kpis">
+    <div class="kpi">
+      <div class="lbl">在线 GPU 节点</div>
+      <div class="val" id="kpiNodes">-</div>
+      <div class="sub" id="kpiNodesSub">等待节点接入...</div>
+    </div>
+    <div class="kpi">
+      <div class="lbl">24h 请求与输出</div>
+      <div class="val" id="kpiReqs">0</div>
+      <div class="sub" id="kpiTokens">0 tokens</div>
+    </div>
+    <div class="kpi">
+      <div class="lbl">24h 平均延迟</div>
+      <div class="val" id="kpiLat">0 ms</div>
+      <div class="sub">含缓存与流式加速</div>
+    </div>
+    <div class="kpi">
+      <div class="lbl">翻译缓存命中率</div>
+      <div class="val" id="kpiCache">0%</div>
+      <div class="sub" id="kpiCacheEntries">已缓存 0 条</div>
+    </div>
+    <div class="kpi">
+      <div class="lbl">异步任务队列</div>
+      <div class="val" id="kpiQueue">0 活跃</div>
+      <div class="sub" id="kpiQueueDone">已完成 0 个任务</div>
+    </div>
+  </section>
+
+  <!-- TAB 1: CLUSTER -->
+  <section id="tab-cluster" class="tab-pane active">
+    <div id="nodesGrid" class="grid-2"></div>
+    <div class="card mt-16" id="fallbackCard"></div>
+  </section>
+
+  <!-- TAB 2: PLAYGROUND & INTEGRATION -->
+  <section id="tab-playground" class="tab-pane">
+    <div class="grid-2">
+      <div class="card">
+        <h3>在线实时调试台 (Playground)</h3>
+        <div class="form-row-3">
+          <select id="pgProto">
+            <option value="openai_stream">OpenAI 流式 (/v1/chat/completions)</option>
+            <option value="translate">专用翻译接口 (/translate 带缓存)</option>
+            <option value="anthropic">Anthropic (/v1/messages)</option>
+          </select>
+          <select id="pgMode">
+            <option value="dev">开发/代码界面精调 (dev)</option>
+            <option value="general">通用自然翻译 (general)</option>
+          </select>
+          <select id="pgTarget">
+            <option value="zh">简体中文 (zh)</option>
+            <option value="en">English (en)</option>
+            <option value="ja">日本語 (ja)</option>
+            <option value="zh-tw">繁體中文 (zh-tw)</option>
+          </select>
+        </div>
+        <textarea id="pgInput" rows="5">Run `cargo test --workspace` before committing changes to `src/inference.rs`. If free VRAM drops below 2 GB, the node enters backoff automatically...</textarea>
+        <div class="btn-row">
+          <button class="btn btn-pri" id="pgRunBtn" onclick="runPlayground()">立即翻译</button>
+          <span id="pgMeta" class="muted"></span>
+        </div>
+        <div class="mt-12">
+          <div class="muted mb-4">译文输出</div>
+          <pre class="code pre-wrap" id="pgOutput">点击「立即翻译」测试集群调度与流式吐字...</pre>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>多协议接入速查</h3>
+        <div class="muted mb-10">当前入口地址：<code id="originLabel"></code></div>
+
+        <div class="snippet-block">
+          <div class="snippet-head"><span>1. OpenAI 兼容 (Cursor / Bob / 沉浸式翻译 OpenAI 模式)</span><button class="btn-xs" onclick="copySnippet('snOpenAI')">复制</button></div>
+          <pre class="code" id="snOpenAI"></pre>
+        </div>
+
+        <div class="snippet-block">
+          <div class="snippet-head"><span>2. Anthropic Claude 兼容 (/v1/messages)</span><button class="btn-xs" onclick="copySnippet('snAnthropic')">复制</button></div>
+          <pre class="code" id="snAnthropic"></pre>
+        </div>
+
+        <div class="snippet-block">
+          <div class="snippet-head"><span>3. 沉浸式翻译 / MTranServer / DeepLX 插件地址</span><button class="btn-xs" onclick="copySnippet('snPlugins')">复制</button></div>
+          <pre class="code" id="snPlugins"></pre>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 3: ASYNC QUEUE -->
+  <section id="tab-async" class="tab-pane">
+    <div class="card mb-16">
+      <h3>提交异步批量翻译任务</h3>
+      <textarea id="asyncInput" rows="4" placeholder="每行输入一条文本，支持批量提交数百条；无可用 GPU 时默认自动持久化排队等待..."></textarea>
+      <div class="btn-row">
+        <button class="btn btn-pri" onclick="submitAsyncJob()">提交到队列</button>
+        <label class="chk-label">
+          <input type="checkbox" id="asyncAllowFb"> 允许在无 GPU 时降级使用 CPU 兜底
+        </label>
+        <button class="btn" onclick="loadJobs()">刷新</button>
+      </div>
+    </div>
+    <div class="card">
+      <h3>最近异步任务</h3>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>任务 ID</th><th>状态</th><th>进度</th><th>执行节点</th><th>创建时间</th><th>操作</th></tr></thead>
+          <tbody id="jobsTable"></tbody>
+        </table>
+      </div>
+      <pre class="code pre-wrap mt-12 hidden" id="jobDetailBox"></pre>
+    </div>
+  </section>
+
+  <!-- TAB 4: API KEYS -->
+  <section id="tab-keys" class="tab-pane">
+    <div class="card mb-16">
+      <h3>签发新 API 密钥</h3>
+      <div class="inline-form">
+        <input id="newKeyName" placeholder="备注名称（如：沉浸式翻译 / Cursor / Bob）" style="max-width:300px">
+        <input id="newKeyRpm" type="number" value="240" placeholder="每分钟限流 RPM" style="max-width:140px">
+        <button class="btn btn-pri" onclick="createKey()">创建 sk- 密钥</button>
+      </div>
+      <div id="createdKeyBanner" class="banner-ok hidden mt-12"></div>
+    </div>
+    <div class="card">
+      <h3>已签发密钥列表</h3>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>名称</th><th>密钥预览</th><th>状态</th><th>限流(RPM)</th><th>调用数</th><th>输出Tokens</th><th>最后使用</th><th>操作</th></tr></thead>
+          <tbody id="keysTable"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 5: SETTINGS & LOGS -->
+  <section id="tab-settings" class="tab-pane">
+    <div class="grid-2">
+      <div class="card">
+        <h3>全局翻译、缓存与默认退避模板</h3>
+        <div class="form-grid-2">
+          <div>
+            <label class="field-lbl">默认翻译模式</label>
+            <select id="cfgMode">
+              <option value="dev">开发/代码界面精调 (dev)</option>
+              <option value="general">通用自然翻译 (general)</option>
+            </select>
+          </div>
+          <div>
+            <label class="field-lbl">新节点默认空闲卸载 (秒)</label>
+            <input id="cfgIdleSec" type="number" min="30">
+          </div>
+          <div>
+            <label class="field-lbl">冷启动等待超时 (秒)</label>
+            <input id="cfgColdTimeout" type="number" min="15">
+          </div>
+          <div>
+            <label class="field-lbl">CPU 兜底空闲休眠 (秒)</label>
+            <input id="cfgFbIdleSec" type="number" min="30">
+          </div>
+        </div>
+
+        <div class="chk-group mt-12">
+          <label class="chk-label"><input type="checkbox" id="cfgCache"> 启用 SQLite 精确缓存</label>
+          <label class="chk-label"><input type="checkbox" id="cfgFallback"> 启用 Hub CPU 同步兜底</label>
+          <label class="chk-label"><input type="checkbox" id="cfgAlias"> 兼容第三方模型别名 (如 gpt-4o-mini)</label>
+        </div>
+
+        <div class="mt-12">
+          <label class="field-lbl">Hy-MT2-1.8B 开发场景指令 (dev_prompt)</label>
+          <textarea id="cfgDevPrompt" rows="4"></textarea>
+        </div>
+
+        <div class="btn-row">
+          <button class="btn btn-pri" onclick="saveSettings()">保存全局策略</button>
+          <button class="btn btn-danger" onclick="clearCache()">清空翻译缓存</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>最近 30 条调用流水</h3>
+        <div class="table-wrap scroll-y">
+          <table>
+            <thead><tr><th>时间</th><th>接口</th><th>节点</th><th>耗时</th><th>缓存</th></tr></thead>
+            <tbody id="logsTable"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<!-- MODAL: NODE SCHEDULE & BACKOFF POLICY -->
+<div class="modal-backdrop hidden" id="nodeModal">
+  <div class="modal">
+    <div class="modal-head">
+      <h3 id="nmTitle">节点调度与退避策略</h3>
+      <button class="btn-xs" onclick="closeModal('nodeModal')">✕</button>
+    </div>
+    <input type="hidden" id="nmNodeId">
+    <div class="form-grid-2">
+      <div>
+        <label class="field-lbl">调度优先级（越大越优先）</label>
+        <input id="nmPrio" type="number" min="1" max="999">
+      </div>
+      <div>
+        <label class="field-lbl">空闲自动卸载显存 (秒)</label>
+        <input id="nmIdle" type="number" min="30" max="86400">
+      </div>
+    </div>
+
+    <div class="section-sep">自动资源退避策略 (实时同步生效)</div>
+    <div class="chk-group">
+      <label class="chk-label"><input type="checkbox" id="nmBpEnabled"> 启用自动退避保护</label>
+      <label class="chk-label"><input type="checkbox" id="nmBpUnload"> 触发退避且空闲时立即卸载显存</label>
+      <label class="chk-label"><input type="checkbox" id="nmBpBattery"> 允许电池供电时接单 (笔记本)</label>
+    </div>
+
+    <div class="form-grid-2 mt-12">
+      <div>
+        <label class="field-lbl">最低剩余系统内存 RAM (MB)</label>
+        <input id="nmRamMin" type="number" min="512" max="65536">
+      </div>
+      <div>
+        <label class="field-lbl">最低剩余显存 VRAM (MB, 独显)</label>
+        <input id="nmVramMin" type="number" min="512" max="65536">
+      </div>
+      <div>
+        <label class="field-lbl">外部 GPU 占用退避阈值 (%)</label>
+        <input id="nmGpuMax" type="number" min="20" max="100">
+      </div>
+      <div>
+        <label class="field-lbl">外部 CPU 占用退避阈值 (%)</label>
+        <input id="nmCpuMax" type="number" min="20" max="100">
+      </div>
+      <div>
+        <label class="field-lbl">持续高负载触发时长 (秒)</label>
+        <input id="nmTrigSec" type="number" min="3" max="120">
+      </div>
+      <div>
+        <label class="field-lbl">负载回落恢复防抖时长 (秒)</label>
+        <input id="nmRecSec" type="number" min="3" max="300">
+      </div>
+    </div>
+    <p class="muted mt-10">提示：热态推理中采用 50% 显存/内存迟滞缓冲与 75% 负载回落防抖，避免频繁启停震荡。</p>
+
+    <div class="btn-row right">
+      <button class="btn" onclick="closeModal('nodeModal')">取消</button>
+      <button class="btn btn-pri" onclick="saveNodeModal()">保存并同步至节点</button>
+    </div>
+  </div>
+</div>
+
+<!-- MODAL: JOIN NEW NODE WIZARD -->
+<div class="modal-backdrop hidden" id="joinModal">
+  <div class="modal">
+    <div class="modal-head">
+      <h3>接入新的 Windows / Mac GPU 节点</h3>
+      <button class="btn-xs" onclick="closeModal('joinModal')">✕</button>
+    </div>
+    <p class="muted">从 GitHub Release 下载对应平台的托盘客户端解压运行，将下方生成的 <code>config.json</code> 放至客户端同目录即可自动引导下载模型并接入本中枢。</p>
+    <div class="form-grid-2">
+      <div>
+        <label class="field-lbl">节点平台</label>
+        <select id="jmPlatform" onchange="refreshJoinConfig()">
+          <option value="mac">macOS (Apple Silicon Metal)</option>
+          <option value="win">Windows (NVIDIA CUDA 12.4)</option>
+        </select>
+      </div>
+      <div>
+        <label class="field-lbl">节点标识 (node_id)</label>
+        <input id="jmNodeId" value="mac-node-1" oninput="refreshJoinConfig()">
+      </div>
+    </div>
+    <pre class="code mt-12" id="jmConfigOut" style="max-height:260px;overflow:auto"></pre>
+    <div class="btn-row right">
+      <button class="btn" onclick="copySnippet('jmConfigOut')">复制 JSON</button>
+      <button class="btn btn-pri" onclick="downloadJoinConfig()">下载 config.json</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+<script src="/static/app.js"></script>
+</body>
+</html>

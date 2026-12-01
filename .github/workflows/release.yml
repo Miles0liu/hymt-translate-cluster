@@ -10,16 +10,20 @@ on:
         description: "Release tag (e.g. v1.1.0)"
         required: true
         default: "v1.1.0"
+      macos_runner:
+        description: "macOS runner image (macos-15 or macos-latest)"
+        required: false
+        default: "macos-15"
 
 permissions:
   contents: write
 
 jobs:
   build-macos:
-    runs-on: macos-latest
+    runs-on: ${{ inputs.macos_runner || 'macos-15' }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
       - name: Install Node & PyInstaller Dependencies
@@ -30,7 +34,7 @@ jobs:
         run: |
           chmod +x node/build_mac.sh
           PYTHON_BIN="$(which python)" ./node/build_mac.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: hymt-node-macos
           path: dist/HyMTNode-macos-*.zip
@@ -38,8 +42,8 @@ jobs:
   build-windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
       - name: Install Node & PyInstaller Dependencies
@@ -49,7 +53,7 @@ jobs:
       - name: Build Windows Tray .exe
         run: |
           powershell -ExecutionPolicy Bypass -File node/build_win.ps1 -PythonBin python
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: hymt-node-windows
           path: dist/HyMTNode-windows-x64.zip
@@ -58,7 +62,7 @@ jobs:
     needs: [build-macos, build-windows]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: artifacts
           merge-multiple: true
@@ -68,7 +72,7 @@ jobs:
           sha256sum *.zip > SHA256SUMS.txt
           cat SHA256SUMS.txt
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
           name: "Hy-MT2 Translate Cluster ${{ inputs.tag || github.ref_name }}"
